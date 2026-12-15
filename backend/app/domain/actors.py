@@ -4,6 +4,10 @@ from dataclasses import dataclass, field
 from .actions import ACTIVATE_SIREN, ALL_TOOLS
 
 
+# Channels where an authenticated human (not a language model) confirms a proposal with the PIN.
+HUMAN_CONFIRM_CHANNELS = frozenset({"rest", "telegram"})
+
+
 def has_permission(user: dict, flag: str) -> bool:
     """An admin holds every permission; anyone else needs the flag set on their user record."""
     return user.get("role") == "admin" or bool(user.get(flag))
@@ -40,6 +44,10 @@ class Actor:
     def may_change_alarm_mode(self) -> bool:
         """Only a human with hardware permission arms or disarms; nodes and the system never do."""
         return self.can_control_hardware and self.channel not in ("node", "system")
+
+    def may_confirm(self, tool_name: str) -> bool:
+        """Confirming a proposed physical action is a human decision: REST or Telegram, never LLM/MCP/chat."""
+        return self.channel in HUMAN_CONFIRM_CHANNELS and self.may_run(tool_name)
 
     def may_run(self, tool_name: str) -> bool:
         return self.can_control_hardware and tool_name in self.allowed_tools

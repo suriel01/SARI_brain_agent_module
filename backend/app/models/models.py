@@ -179,3 +179,22 @@ class AlarmFaultRow(Base):
     kind = Column(String(30), nullable=False)
     since = Column(Float, nullable=False)
     reason = Column(String(200), nullable=False, default="")
+
+
+class PendingActionRow(Base):
+    """Physical action proposed through chat, LLM or MCP, waiting for a human with the PIN (one-time id)."""
+
+    __tablename__ = "pending_actions"
+
+    id = Column(String(32), primary_key=True)
+    tool = Column(String(30), nullable=False)
+    args = Column(JSON, nullable=False, default=dict)
+    origin = Column(String(20), nullable=False)
+    requested_by = Column(String(100), nullable=False)
+    created_at = Column(Float, nullable=False)
+    expires_at = Column(Float, nullable=False, index=True)
+    status = Column(String(20), nullable=False, index=True)
+    decided_by = Column(String(100), nullable=True)
+    decided_at = Column(Float, nullable=True)
+    result_status = Column(String(20), nullable=True)
+    result_message = Column(String(300), nullable=True)

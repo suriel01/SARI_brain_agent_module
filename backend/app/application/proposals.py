@@ -1,0 +1,149 @@
+"""Propose → confirm: language-driven channels (chat, LLM, MCP) never run a physical action themselves.
+
+They create a proposal; an authenticated human with hardware permission confirms it with the PIN
+(checked by the channel, after the permission) and the action then runs through the choke point as
+that human, so the audit trail names who approved it.
+"""
+import logging
+import secrets
+import time
+from typing import Callable, Optional
+
+from ..domain.actors import Actor
+from ..domain.proposals import CONFIRMED, PENDING, REJECTED, Proposal, ProposalError, new_proposal
+from .ports import AuditPort, BroadcastPort, ProposalRepository
+
+logger = logging.getLogger("sari_proposals")
+
+ID_ATTEMPTS = 5
+
+DESCRIPTIONS = {
+    "activate_siren": {"es": "activar la sirena", "en": "activate the siren"},
+    "deactivate_siren": {"es": "desactivar la sirena", "en": "deactivate the siren"},
+    "lock_gates": {"es": "bloquear los accesos (simulado)", "en": "lock the gates (simulated)"},
+    "unlock_gates": {"es": "desbloquear los accesos (simulado)", "en": "unlock the gates (simulated)"},
+}
+
+TELEGRAM_PROPOSAL_MSG = (
+    "🛡️ *Acción física propuesta* por `{requested_by}` ({origin}): {action}.\n"
+    "Confirma en los próximos {ttl}s con `/confirmar {id} <PIN>` o recházala con `/rechazar {id}`."
+)
+
+
+def describe(tool: str, lang: str = "es") -> str:
+    texts = DESCRIPTIONS.get(tool, {})
+    return texts.get(lang) or texts.get("es") or tool
+
+
+class ProposalService:
+    def __init__(self, *, repo: ProposalRepository, physical_action: Callable[..., dict], audit: AuditPort,
+                 broadcast: BroadcastPort, notify: Callable[[str], object],
+                 clock: Callable[[], float] = time.time, new_id: Callable[[], str] = lambda: secrets.token_hex(4)):
+        self.repo = repo
+        self.physical_action = physical_action
+        self.audit = audit
+        self.broadcast = broadcast
+        self.notify = notify
+        self.clock = clock
+        self.new_id = new_id
+
+    # -- proposing -------------------------------------------------------------------------------
+    def propose(self, actor: Optional[Actor], tool: str, args: Optional[dict] = None, *, origin: str) -> dict:
+        """Stores a proposal; never touches the hardware. The proposer must already be allowed to run it."""
+        if actor is None or not actor.may_run(tool):
+            return {"status": "denied", "message": "⛔ Permission denied: hardware control not authorized."}
+        now = self.clock()
+        try:
+            for _ in range(ID_ATTEMPTS):
+                proposal = new_proposal(self.new_id(), tool, args or {}, origin=origin, requested_by=actor.name,
+                                        now=now)
+                if self.repo.add(proposal):
+                    break
+            else:
+                return {"status": "failed", "message": "Could not store the proposal."}
+        except ProposalError as exc:
+            return {"status": "invalid", "message": str(exc)}
+        except Exception as exc:  # noqa: BLE001 - the store is down: nothing was proposed, say so
+            logger.error("Could not store a proposal: %s", exc)
+            return {"status": "failed", "message": "Proposal store unavailable; nothing was proposed."}
+        self._publish({"event": "action_proposed", "proposal": proposal.to_dict()})
+        if origin == "mcp":
+            self._notify(TELEGRAM_PROPOSAL_MSG.format(requested_by=actor.name, origin=origin, id=proposal.id,
+                                                      action=describe(proposal.tool), ttl=int(proposal.expires_at - now)))
+        return {"status": "proposed", "proposal": proposal.to_dict()}
+
+    # -- reading -----------------------------------------------------------------------------------
+    def get(self, proposal_id: str) -> Optional[Proposal]:
+        return self.repo.get(proposal_id)
+
+    def pending(self, limit: int = 50) -> list:
+        return [p.to_dict() for p in self.repo.list_open(self.clock(), limit)]
+
+    # -- deciding ----------------------------------------------------------------------------------
+    def check_permission(self, actor: Optional[Actor], proposal: Proposal) -> Optional[dict]:
+        """None when ``actor`` may decide this proposal; otherwise the audited denial. Channels call this
+        before checking the PIN, so an account without permission learns nothing about the PIN."""
+        if actor is not None and actor.may_confirm(proposal.tool):
+            return None
+        self.audit.record(actor, proposal.tool, "denied", f"proposal {proposal.id}: not authorized to decide")
+        return {"status": "denied", "message": "⛔ Permission denied: hardware control not authorized."}
+
+    def reject_pin(self, actor: Actor, proposal: Proposal, detail: str) -> None:
+        self.audit.record(actor, proposal.tool, "denied", f"proposal {proposal.id}: {detail}")
+
+    def confirm(self, actor: Optional[Actor], proposal_id: str) -> dict:
+        """Runs the proposed action once, as ``actor``. The caller has already checked the PIN."""
+        proposal = self.repo.get(proposal_id)
+        if proposal is None:
+            return {"status": "not_found", "message": "Unknown proposal."}
+        denied = self.check_permission(actor, proposal)
+        if denied:
+            return denied
+        now = self.clock()
+        if not self.repo.decide(proposal_id, CONFIRMED, actor.name, now):
+            return self._not_open(proposal_id, now)
+        try:
+            result = self.physical_action(proposal.tool, proposal.args, actor=actor)
+        except Exception as exc:  # noqa: BLE001 - reported, never a 500 after the proposal was consumed
+            logger.exception("Confirmed proposal %s raised", proposal_id)
+            result = {"status": "failed", "message": str(exc)}
+        try:
+            self.repo.set_result(proposal_id, str(result.get("status")), str(result.get("message", "")))
+        except Exception:  # noqa: BLE001 - the choke point already audited the action itself
+            logger.exception("Could not store the result of proposal %s", proposal_id)
+        self._publish({"event": "action_decided", "id": proposal_id, "status": CONFIRMED,
+                       "result_status": result.get("status")})
+        return {"status": "confirmed", "proposal_id": proposal_id, "result": result}
+
+    def reject(self, actor: Optional[Actor], proposal_id: str) -> dict:
+        proposal = self.repo.get(proposal_id)
+        if proposal is None:
+            return {"status": "not_found", "message": "Unknown proposal."}
+        denied = self.check_permission(actor, proposal)
+        if denied:
+            return denied
+        now = self.clock()
+        if not self.repo.decide(proposal_id, REJECTED, actor.name, now):
+            return self._not_open(proposal_id, now)
+        self._publish({"event": "action_decided", "id": proposal_id, "status": REJECTED})
+        return {"status": "rejected", "proposal_id": proposal_id}
+
+    # -- helpers -----------------------------------------------------------------------------------
+    def _not_open(self, proposal_id: str, now: float) -> dict:
+        current = self.repo.get(proposal_id)
+        if current is not None and current.status == PENDING:
+            self.repo.expire(proposal_id, now)
+            return {"status": "expired", "message": "The proposal expired; nothing was done."}
+        return {"status": "already_decided", "message": f"The proposal is already {current.status if current else 'gone'}."}
+
+    def _publish(self, payload: dict) -> None:
+        try:
+            self.broadcast.publish(payload)
+        except Exception:  # noqa: BLE001 - best effort
+            logger.warning("Could not broadcast a proposal event")
+
+    def _notify(self, text: str) -> None:
+        try:
+            self.notify(text)
+        except Exception:  # noqa: BLE001 - Telegram is best effort
+            logger.warning("Could not send a proposal notification")
