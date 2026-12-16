@@ -31,9 +31,9 @@ Branch: `feat/llm-propose-confirm` (stacked on `feat/alarm-state-machine`). Deli
 
 | ID | Specs | Route | Status | Commit |
 |---|---|---|---|---|
-| E1 | S1, S2, S3 | inline | done (15 tests RED→GREEN; full suite pending) | see git log |
-| E2 | S1, S4, S5 (API), S6, S7 | inline | pending | |
-| E3 | S5 (UI) | writer (parallel with E2) | pending | |
+| E1 | S1, S2, S3 | inline | done (15 tests RED→GREEN; full suite green with E2) | `02f48dd` |
+| E2 | S1, S4, S5 (API), S6, S7 | inline | done (24 tests RED→GREEN; 563 pass) | see git log |
+| E3 | S5 (UI) | inline (E2 finished first, so no parallel writer reason) | pending | |
 
 ## Log
 
@@ -44,3 +44,10 @@ Branch: `feat/llm-propose-confirm` (stacked on `feat/alarm-state-machine`). Deli
   - MCP tools (`sari_mcp_server.py`) when `SARI_MCP_HARDWARE_ENABLED=true`.
 
   Telegram free text and commands already require the PIN in the message and do not involve the LLM, so they stay direct.
+- L3 (2026-12-15) owner: "Termina la Fase E". E2 is done, test-first: 22 of 24 new tests in `tests/unit/test_proposal_channels.py` were RED before the change.
+  - Chat: the fast-rails and the NeMo actions only propose. The reply carries `proposal` (`ChatMessageResponse.proposal`, a response-only field) and says "Acción propuesta (no ejecutada)". The NeMo proposal is passed back through the `last_proposal` contextvar.
+  - `actions.co`: the flows answer with `$res` (the action's own text) instead of canned success claims (S6).
+  - MCP: the tools propose and never execute (S7). Telegram gets a message with ✅ Confirmar (PIN) and ❌ Rechazar buttons.
+  - Telegram: `/confirmar <ID> <PIN>` checks permission first, then the PIN (counted per chat; a wrong PIN is audited); `/rechazar <ID>` takes no PIN; the help text lists both (S4).
+  - `ProposalService.propose` now audits a denied proposal. The chat previously audited denials through the choke point, so parity is kept.
+  - Pinned old tests updated on purpose: `test_physical_actions` (the LLM and MCP no longer execute; a human confirm does, and MCP cannot confirm its own proposal) and `test_audit` (a successful chat request leaves no audit row until it is confirmed).

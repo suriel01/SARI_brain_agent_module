@@ -73,20 +73,25 @@ define user ask camera snapshot
   "ver camara"
   "ver cámara"
 
+# Phase E: physical actions only create a proposal; the bot repeats the action's own reply
+# (proposal id or denial) instead of claiming the hardware already acted.
+define bot report action result
+  "$res"
+
 define flow activate siren
   user ask activate siren
   $res = execute execute_activar_sirena
-  bot respond "🚨 Entendido. He activado la sirena/alarma física de emergencia por 30 segundos. El sistema se encuentra en alerta máxima."
+  bot report action result
 
 define flow deactivate siren
   user ask deactivate siren
   $res = execute execute_desactivar_sirena
-  bot respond "🔊 Entendido. La sirena/alarma física ha sido desactivada. El sistema vuelve a su estado de monitoreo normal."
+  bot report action result
 
 define flow close gates
   user ask close gates
   $res = execute execute_cerrar_accesos
-  bot respond "🔒 Entendido. Todos los accesos perimetrales han sido bloqueados con éxito."
+  bot report action result
 
 define flow express greeting
   user express greeting

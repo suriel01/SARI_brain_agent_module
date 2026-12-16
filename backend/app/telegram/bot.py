@@ -11,7 +11,9 @@ from typing import Optional, Dict, Any
 from .service import get_bot_token, is_chat_allowed, send_telegram_message, send_telegram_alert_photo
 from ..database import SessionLocal
 from ..routers.hardware import Actor, execute_physical_tool
-from ..adapters.composition import state
+from ..adapters.composition import proposals, state
+from ..application.proposals import describe
+import re
 from ..crud import crud
 from ..models import models
 from ..netpolicy import is_allowed_stream_url
@@ -61,6 +63,65 @@ def _act(tool: str, args: dict, chat_id: Any, success_reply: str) -> str:
     return f"⚠️ *La acción física no pudo completarse*: {result.get('message', '')}"
 
 
+PROPOSAL_ID = re.compile(r"[0-9a-f]{8,64}")
+CONFIRM_USAGE = "ℹ️ Uso: `/confirmar <ID> <PIN>`"
+REJECT_USAGE = "ℹ️ Uso: `/rechazar <ID>`"
+
+
+def _decision_reply(result: dict, proposal) -> str:
+    status = result.get("status")
+    if status == "confirmed":
+        outcome = result.get("result", {})
+        if outcome.get("status") == "success":
+            return f"✅ *Acción confirmada* y ejecutada: {describe(proposal.tool)}."
+        return f"⚠️ *Acción confirmada*, pero no pudo completarse: {outcome.get('message', '')}"
+    if status == "rejected":
+        return f"❌ Propuesta `{proposal.id}` rechazada; no se ejecutó nada."
+    if status == "denied":
+        return "⛔ Acción física denegada para este chat."
+    if status == "expired":
+        return "⌛ La propuesta expiró; no se ejecutó nada."
+    if status == "already_decided":
+        return "ℹ️ Esa propuesta ya fue decidida; no se ejecutó nada nuevo."
+    return f"⚠️ {result.get('message', 'No se pudo procesar la propuesta.')}"
+
+
+def _proposal_or_reply(proposal_id: str):
+    """(proposal, None) or (None, reply) for an unknown or malformed id."""
+    if not PROPOSAL_ID.fullmatch(proposal_id):
+        return None, f"❓ La propuesta `{proposal_id[:16]}` no existe." if proposal_id.isalnum() else "❓ La propuesta no existe."
+    proposal = proposals.get(proposal_id)
+    if proposal is None:
+        return None, f"❓ La propuesta `{proposal_id}` no existe."
+    return proposal, None
+
+
+def confirm_proposal(proposal_id: str, pin: str, chat_id: str) -> str:
+    """`/confirmar <ID> <PIN>`: permission first, then the PIN (counted per chat), then one execution."""
+    proposal, reply = _proposal_or_reply(proposal_id)
+    if reply:
+        return reply
+    actor = telegram_actor(chat_id)
+    denied = proposals.check_permission(actor, proposal)
+    if denied:
+        return _decision_reply(denied, proposal)
+    ok = _chat_pin_ok(pin, chat_id)
+    if ok is None:
+        proposals.reject_pin(actor, proposal, "PIN locked out")
+        return PIN_LOCKED_MSG
+    if not ok:
+        proposals.reject_pin(actor, proposal, "wrong PIN")
+        return "⚠️ *PIN inválido.* No se ejecutó nada.\n" + CONFIRM_USAGE
+    return _decision_reply(proposals.confirm(actor, proposal_id), proposal)
+
+
+def reject_proposal(proposal_id: str, chat_id: str) -> str:
+    proposal, reply = _proposal_or_reply(proposal_id)
+    if reply:
+        return reply
+    return _decision_reply(proposals.reject(telegram_actor(chat_id), proposal_id), proposal)
+
+
 SILENCE_PIN_PROMPT = (
     "⚠️ *PIN inválido o ausente.*\nPara silenciar la sirena física, ingresa el PIN de seguridad:\n`/silenciar <PIN>`"
 )
@@ -85,6 +146,11 @@ def handle_telegram_callback(cb_data: str, chat_id: Any) -> Optional[str]:
         return "🔐 Para operar los portones envía el PIN de seguridad:\n`/portones <PIN>`"
     if cb_data in ["btn_status"]:
         return handle_telegram_command("/status", from_chat_id=cid)
+    kind, _, proposal_id = cb_data.partition(":")
+    if kind in ("prop_confirm", "prop_reject") and PROPOSAL_ID.fullmatch(proposal_id):
+        if kind == "prop_reject":
+            return reject_proposal(proposal_id, cid)
+        return f"🔐 Para confirmar envía tu PIN de seguridad:\n`/confirmar {proposal_id} <PIN>`"
     return None
 
 
@@ -168,6 +234,8 @@ def handle_telegram_command(text: str, from_chat_id: Any) -> str:
             "• `/sirena [PIN]` - Activa la sirena táctica (Requiere PIN de seguridad).\n"
             "• `/silenciar [PIN]` - Silencia y apaga la sirena táctica (Requiere PIN de seguridad).\n"
             "• `/portones [PIN]` - Bloquea/abre los accesos perimetrales.\n"
+            "• `/confirmar <ID> <PIN>` - Confirma una acción física propuesta por el chat, la IA o MCP.\n"
+            "• `/rechazar <ID>` - Rechaza una acción propuesta (no ejecuta nada).\n"
             "• `/fotos` o `/foto all` - Envía capturas de todos los módulos Ojos.\n" \
             "• `/foto [id]` - Captura de un módulo específico (ej: `/foto Jetson-PTZ_1`).\n\n"
             "💬 *IA Táctica:* Escribe cualquier consulta u orden en lenguaje natural para comunicarte directamente con el agente SARI."
@@ -217,6 +285,16 @@ def handle_telegram_command(text: str, from_chat_id: Any) -> str:
         if not ok:
             return SILENCE_PIN_PROMPT
         return _act("deactivate_siren", {}, chat_id_str, "🔊 *Sirena táctica silenciada* y apagada correctamente.")
+
+    if cmd == "/confirmar":
+        if len(parts) != 3:
+            return CONFIRM_USAGE
+        return confirm_proposal(parts[1].lower(), parts[2], chat_id_str)
+
+    if cmd == "/rechazar":
+        if len(parts) != 2:
+            return REJECT_USAGE
+        return reject_proposal(parts[1].lower(), chat_id_str)
 
     if cmd == "/portones":
         parts = text.split()

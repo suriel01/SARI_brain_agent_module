@@ -15,17 +15,26 @@ OLLAMA_EMBED_MODEL = "nomic-embed-text"
 
 from app.database import SessionLocal
 from app.models import models
-from app.routers.hardware import Actor, execute_physical_tool
+from app.adapters.composition import proposals
+from app.application.proposals import describe
+from app.routers.hardware import Actor
 
 
 def _mcp_actor() -> Actor:
-    """The local MCP client may drive hardware only when explicitly enabled for this host."""
+    """The local MCP client may propose hardware actions only when explicitly enabled for this host."""
     enabled = os.environ.get("SARI_MCP_HARDWARE_ENABLED", "false").strip().lower() == "true"
     return Actor(name="mcp:local", channel="mcp", can_control_hardware=enabled)
 
 
 def _run(tool: str, args: dict) -> str:
-    return execute_physical_tool(tool, args, actor=_mcp_actor()).get("message", "")
+    """Phase E: MCP never drives hardware. It creates a proposal a human confirms with the PIN."""
+    result = proposals.propose(_mcp_actor(), tool, args, origin="mcp")
+    if result.get("status") != "proposed":
+        return result.get("message", "Proposal refused.")
+    p = result["proposal"]
+    ttl = max(0, int(round(p["expires_at"] - p["created_at"])))
+    return (f"Proposed, nothing was executed: {describe(p['tool'], 'en')}. A human must confirm it with the PIN "
+            f"within {ttl} s (Telegram: /confirmar {p['id']} <PIN>, or the dashboard). Proposal id: {p['id']}.")
 
 
 @mcp.tool()

@@ -11,8 +11,9 @@ from ..database import get_db
 from ..crud import crud
 from ..schemas import schemas
 from .deps import get_current_user
-from .hardware import Actor, execute_physical_tool
-from ..adapters.composition import state
+from .hardware import Actor
+from ..adapters.composition import proposals, state
+from ..application.proposals import proposal_reply
 from ..security import has_perm, require_pin
 
 router = APIRouter()
@@ -29,22 +30,35 @@ config = RailsConfig.from_path(guardrails_path)
 
 # Actor on whose behalf the LLM is acting. Unset means no one: every physical action is denied.
 current_actor: contextvars.ContextVar = contextvars.ContextVar("sari_llm_actor", default=None)
+current_lang: contextvars.ContextVar = contextvars.ContextVar("sari_llm_lang", default="es")
+# The proposal an LLM action made during this request, so the reply can offer confirm/reject.
+last_proposal: contextvars.ContextVar = contextvars.ContextVar("sari_llm_proposal", default=None)
+
+
+def _propose(actor, tool: str, args: dict, origin: str, lang: str):
+    """Phase E: language never drives hardware. Returns (reply text, proposal dict or None)."""
+    result = proposals.propose(actor, tool, args, origin=origin)
+    return proposal_reply(result, lang), result.get("proposal")
+
+
+async def _llm_propose(tool: str, args: dict) -> str:
+    text, proposal = _propose(current_actor.get(), tool, args, "llm", current_lang.get())
+    if proposal is not None:
+        last_proposal.set(proposal)
+    return text
 
 
 @action(name="execute_activar_sirena")
 async def action_activate_siren():
-    res = execute_physical_tool("activate_siren", {"duration_seconds": 30}, actor=current_actor.get())
-    return res.get("message", "")
+    return await _llm_propose("activate_siren", {"duration_seconds": 30})
 
 @action(name="execute_desactivar_sirena")
 async def action_deactivate_siren():
-    res = execute_physical_tool("deactivate_siren", {}, actor=current_actor.get())
-    return res.get("message", "")
+    return await _llm_propose("deactivate_siren", {})
 
 @action(name="execute_cerrar_accesos")
 async def action_lock_gates():
-    res = execute_physical_tool("lock_gates", {}, actor=current_actor.get())
-    return res.get("message", "")
+    return await _llm_propose("lock_gates", {})
 
 # Global NeMo Guardrails instance
 rails_app = LLMRails(config)
@@ -52,11 +66,10 @@ rails_app.register_action(action_activate_siren, name="execute_activar_sirena")
 rails_app.register_action(action_deactivate_siren, name="execute_desactivar_sirena")
 rails_app.register_action(action_lock_gates, name="execute_cerrar_accesos")
 
-def _failure_reply(result: dict, lang: str) -> str:
-    detail = result.get("message", "")
-    if lang == "en":
-        return f"⚠️ The physical action could not be completed: {detail}"
-    return f"⚠️ La acción física no pudo completarse: {detail}"
+def _reply_with_proposal(db: Session, thread_id: int, text: str, proposal):
+    msg_db = crud.add_message(db, thread_id, role="agent", content=text)
+    msg_db.proposal = proposal  # response-only attribute (ChatMessageResponse.proposal)
+    return msg_db
 
 
 NODE_ONLINE_WINDOW_S = 120.0
@@ -211,15 +224,8 @@ async def chat_endpoint(req: schemas.ChatRequest, db: Session = Depends(get_db),
         "silenciar sirena", "silenciar alarma", "turn off siren", "deactivate siren", 
         "turn off alarm", "deactivate alarm", "silence siren", "silence alarm", "stop siren"
     ]):
-        result = execute_physical_tool("deactivate_siren", {}, actor=chat_actor)
-        if result.get("status") == "denied":
-            resp_content = "Protocol denied: Insufficient clearance to deactivate the physical siren." if lang == "en" else "Protocolo denegado: Autorización insuficiente para desactivar la sirena/alarma física."
-        elif result.get("status") != "success":
-            resp_content = _failure_reply(result, lang)
-        else:
-            resp_content = "🔊 Acknowledged. The physical alarm/siren has been deactivated. The system returns to normal monitoring state." if lang == "en" else "🔊 Entendido. La sirena física/alarma ha sido desactivada. El sistema vuelve a su estado de monitoreo normal."
-        msg_db = crud.add_message(db, thread_id, role="agent", content=resp_content)
-        return msg_db
+        text, proposal = _propose(chat_actor, "deactivate_siren", {}, "chat", lang)
+        return _reply_with_proposal(db, thread_id, text, proposal)
 
     # Fast-rail: Activate Siren
     if any(k in msg_lower for k in [
@@ -228,30 +234,16 @@ async def chat_endpoint(req: schemas.ChatRequest, db: Session = Depends(get_db),
         "sonar alarma", "sonar sirena", "turn on siren", "activate siren", "turn on alarm", 
         "activate alarm", "sound alarm", "sound siren"
     ]):
-        result = execute_physical_tool("activate_siren", {"duration_seconds": 30}, actor=chat_actor)
-        if result.get("status") == "denied":
-            resp_content = "Protocol denied: Insufficient clearance to activate the physical siren." if lang == "en" else "Protocolo denegado: Autorización insuficiente para activar la sirena/alarma física."
-        elif result.get("status") != "success":
-            resp_content = _failure_reply(result, lang)
-        else:
-            resp_content = "🚨 Acknowledged. I have activated the emergency physical siren for 30 seconds. Perimeter is now on maximum alert." if lang == "en" else "🚨 Entendido. He activado la sirena física/alarma de emergencia por 30 segundos. El sistema se encuentra en alerta máxima."
-        msg_db = crud.add_message(db, thread_id, role="agent", content=resp_content)
-        return msg_db
+        text, proposal = _propose(chat_actor, "activate_siren", {"duration_seconds": 30}, "chat", lang)
+        return _reply_with_proposal(db, thread_id, text, proposal)
 
     # Fast-rail: Lock Perimeter Gates
     if any(k in msg_lower for k in [
         "bloquear accesos", "cerrar accesos", "bloquea accesos", "cerrar puertas", 
         "lock gates", "close gates", "lock perimeter", "close doors"
     ]):
-        result = execute_physical_tool("lock_gates", {}, actor=chat_actor)
-        if result.get("status") == "denied":
-            resp_content = "Protocol denied: Insufficient clearance to lock perimeter gates." if lang == "en" else "Protocolo denegado: Autorización insuficiente para bloquear accesos."
-        elif result.get("status") != "success":
-            resp_content = _failure_reply(result, lang)
-        else:
-            resp_content = "🔒 Acknowledged. Perimeter gates marked as locked (simulated: no gate hardware is connected)." if lang == "en" else "🔒 Entendido. Accesos perimetrales marcados como bloqueados (simulado: no hay hardware de portones conectado)."
-        msg_db = crud.add_message(db, thread_id, role="agent", content=resp_content)
-        return msg_db
+        text, proposal = _propose(chat_actor, "lock_gates", {}, "chat", lang)
+        return _reply_with_proposal(db, thread_id, text, proposal)
 
     # Fast-rail: Camera / Snapshot Request (latest real evidence frame, never a fabricated one)
     if any(k in msg_lower for k in [
@@ -337,13 +329,19 @@ async def chat_endpoint(req: schemas.ChatRequest, db: Session = Depends(get_db),
     messages.append({"role": "user", "content": req.message})
 
     llm_text = None
+    llm_proposal = None
 
     # Try NeMo Guardrails (with language context)
     try:
         actor_token = current_actor.set(Actor.from_user(current_user, "llm"))
+        lang_token = current_lang.set(lang)
+        proposal_token = last_proposal.set(None)
         try:
             response = await rails_app.generate_async(messages=messages)
+            llm_proposal = last_proposal.get()
         finally:
+            last_proposal.reset(proposal_token)
+            current_lang.reset(lang_token)
             current_actor.reset(actor_token)
         if isinstance(response, dict) and "content" in response:
             llm_text = response["content"]
@@ -379,7 +377,7 @@ async def chat_endpoint(req: schemas.ChatRequest, db: Session = Depends(get_db),
                 else "⚠️ El motor de IA táctica Ollama no está respondiendo en este momento. Por favor verifica que esté activo."
             )
 
-    msg_db = crud.add_message(db, thread_id, role="agent", content=llm_text)
+    msg_db = _reply_with_proposal(db, thread_id, llm_text, llm_proposal)
     state.add_log(f"🤖 Agent responded in Chat Thread #{thread_id} ({lang.upper()})", level="INFO", camera_module="CHAT_AGENT")
     return msg_db
 

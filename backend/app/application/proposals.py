@@ -35,6 +35,33 @@ def describe(tool: str, lang: str = "es") -> str:
     return texts.get(lang) or texts.get("es") or tool
 
 
+def telegram_buttons(proposal_id: str) -> dict:
+    """Inline keyboard of a proposal: confirming still needs the PIN as a command, rejecting does not."""
+    return {"inline_keyboard": [[
+        {"text": "✅ Confirmar (PIN)", "callback_data": f"prop_confirm:{proposal_id}"},
+        {"text": "❌ Rechazar", "callback_data": f"prop_reject:{proposal_id}"},
+    ]]}
+
+
+def proposal_reply(result: dict, lang: str = "es") -> str:
+    """What a language channel tells the human after proposing: never that the action already happened."""
+    status = result.get("status")
+    if status == "proposed":
+        p = result["proposal"]
+        ttl = max(0, int(round(p["expires_at"] - p["created_at"])))
+        if lang == "en":
+            return (f"🛡️ Action proposed (not executed): {describe(p['tool'], 'en')}. "
+                    f"Confirm it with your PIN within {ttl} s or reject it. ID `{p['id']}`.")
+        return (f"🛡️ Acción propuesta (no ejecutada): {describe(p['tool'], 'es')}. "
+                f"Confírmala con tu PIN en los próximos {ttl} s o recházala. ID `{p['id']}`.")
+    if status == "denied":
+        return ("⛔ Action denied: hardware control not authorized." if lang == "en"
+                else "⛔ Acción denegada: no tienes autorización para controlar el hardware.")
+    detail = result.get("message", "")
+    return (f"⚠️ The proposal was not recorded ({detail}). Nothing was executed." if lang == "en"
+            else f"⚠️ No se registró la propuesta ({detail}). No se ejecutó nada.")
+
+
 class ProposalService:
     def __init__(self, *, repo: ProposalRepository, physical_action: Callable[..., dict], audit: AuditPort,
                  broadcast: BroadcastPort, notify: Callable[[str], object],
@@ -51,6 +78,10 @@ class ProposalService:
     def propose(self, actor: Optional[Actor], tool: str, args: Optional[dict] = None, *, origin: str) -> dict:
         """Stores a proposal; never touches the hardware. The proposer must already be allowed to run it."""
         if actor is None or not actor.may_run(tool):
+            try:
+                self.audit.record(actor, tool, "denied", f"proposal from {origin}: not authorized to propose")
+            except Exception:  # noqa: BLE001 - the denial stands even if the audit store is down
+                logger.exception("Could not audit a denied proposal")
             return {"status": "denied", "message": "⛔ Permission denied: hardware control not authorized."}
         now = self.clock()
         try:
@@ -69,7 +100,8 @@ class ProposalService:
         self._publish({"event": "action_proposed", "proposal": proposal.to_dict()})
         if origin == "mcp":
             self._notify(TELEGRAM_PROPOSAL_MSG.format(requested_by=actor.name, origin=origin, id=proposal.id,
-                                                      action=describe(proposal.tool), ttl=int(proposal.expires_at - now)))
+                                                      action=describe(proposal.tool), ttl=int(proposal.expires_at - now)),
+                         telegram_buttons(proposal.id))
         return {"status": "proposed", "proposal": proposal.to_dict()}
 
     # -- reading -----------------------------------------------------------------------------------
@@ -142,8 +174,8 @@ class ProposalService:
         except Exception:  # noqa: BLE001 - best effort
             logger.warning("Could not broadcast a proposal event")
 
-    def _notify(self, text: str) -> None:
+    def _notify(self, text: str, reply_markup: Optional[dict] = None) -> None:
         try:
-            self.notify(text)
+            self.notify(text, reply_markup=reply_markup)
         except Exception:  # noqa: BLE001 - Telegram is best effort
             logger.warning("Could not send a proposal notification")
