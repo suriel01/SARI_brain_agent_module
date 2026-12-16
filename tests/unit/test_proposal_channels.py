@@ -221,3 +221,83 @@ def test_telegram_buttons_reject_at_once_and_ask_the_pin_to_confirm(siren, notes
 def test_telegram_help_mentions_confirm_and_reject():
     help_text = tg("/ayuda")
     assert "/confirmar" in help_text and "/rechazar" in help_text
+
+
+# -- verifier advisories (Phase E) ------------------------------------------------------------------------
+def test_proposal_ids_are_128_bit_tokens(siren):
+    import re as _re
+
+    pid = mcp_proposal()
+    assert _re.fullmatch(r"[0-9a-f]{32}", pid)
+
+
+@pytest.mark.parametrize("duration", [0, -5, 301, 10 ** 9, True, 2.5])
+def test_out_of_range_siren_durations_are_never_proposed(monkeypatch, siren, notes, duration):
+    monkeypatch.setenv("SARI_MCP_HARDWARE_ENABLED", "true")
+    from app import sari_mcp_server as mcp
+
+    assert "nothing" in mcp.activate_siren(duration).lower()
+    assert open_proposals() == [] and notes == []
+
+
+def test_spanish_duration_is_normalized_and_shown_to_the_human(monkeypatch, siren, notes):
+    monkeypatch.setenv("SARI_MCP_HARDWARE_ENABLED", "true")
+    from app import sari_mcp_server as mcp
+
+    mcp.activar_sirena(45)
+    (proposal,) = open_proposals()
+    assert proposal["args"] == {"duration_seconds": 45}
+    assert "(45 s)" in notes[-1][0]
+
+
+def test_store_down_while_confirming_is_503_and_runs_nothing(client, admin_headers, siren, monkeypatch):
+    from app.adapters import composition
+
+    pid = mcp_proposal()
+
+    def broken(*a, **k):
+        raise RuntimeError("db down")
+    monkeypatch.setattr(composition.proposals.repo, "decide", broken)
+    res = client.post(f"/api/actions/{pid}/confirm", json={"pin": PIN}, headers=admin_headers)
+    assert res.status_code == 503 and siren.calls == []
+    assert "no se ejecutó nada" in tg(f"/confirmar {pid} {PIN}").lower() and siren.calls == []
+
+
+def test_unprivileged_users_cannot_tell_real_proposal_ids_from_fake_ones(client, monitor_headers, siren):
+    pid = mcp_proposal()
+    for target in (pid, "0" * 32):
+        assert client.post(f"/api/actions/{target}/confirm", json={"pin": PIN}, headers=monitor_headers).status_code == 403
+        assert client.post(f"/api/actions/{target}/reject", headers=monitor_headers).status_code == 403
+
+
+def test_llm_persona_says_actions_are_only_proposed():
+    persona = pathlib.Path("backend/app/guardrails/config.yml").read_text(encoding="utf-8")
+    assert "propuesta" in persona and "PIN" in persona
+    assert "antes de ejecutar" not in persona
+
+
+def test_a_proposal_is_not_lost_when_the_llm_fails_after_making_it(client, admin_headers, siren, monkeypatch):
+    from app.routers import chat as chat_router
+
+    async def fails_after_proposing(messages):
+        await chat_router.action_activate_siren()
+        raise RuntimeError("LLM crashed")
+    monkeypatch.setattr(chat_router.rails_app, "generate_async", fails_after_proposing)
+    monkeypatch.setattr(chat_router.requests, "post", lambda *a, **k: (_ for _ in ()).throw(OSError("no ollama")))
+    body = chat(client, admin_headers, "¿puedes ayudarme?")
+    assert body["proposal"]["tool"] == "activate_siren" and body["proposal"]["id"] in body["content"]
+    assert siren.calls == []
+
+
+def test_store_down_while_reading_a_proposal_is_503_and_runs_nothing(client, admin_headers, siren, monkeypatch):
+    from app.adapters import composition
+
+    pid = mcp_proposal()
+
+    def broken(*a, **k):
+        raise RuntimeError("db down")
+    monkeypatch.setattr(composition.proposals.repo, "get", broken)
+    assert client.post(f"/api/actions/{pid}/confirm", json={"pin": PIN}, headers=admin_headers).status_code == 503
+    assert client.post(f"/api/actions/{pid}/reject", headers=admin_headers).status_code == 503
+    assert "no se ejecutó nada" in tg(f"/confirmar {pid} {PIN}").lower()
+    assert siren.calls == []

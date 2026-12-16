@@ -6,9 +6,11 @@ decided at most once (confirmed, rejected or expired); its id is the one-time no
 from dataclasses import dataclass, field
 from typing import Any, Dict, Optional
 
-from .actions import ALL_TOOLS, canonical_action
+from .actions import ACTIVATE_SIREN, ALL_TOOLS, DEFAULT_SIREN_SECONDS, canonical_action
 
 PROPOSAL_TTL_SECONDS = 60.0
+# Same cap the siren service applies; a proposal outside it is refused instead of silently clamped.
+MAX_SIREN_SECONDS = 300
 
 PENDING = "pending"
 CONFIRMED = "confirmed"
@@ -17,7 +19,7 @@ EXPIRED = "expired"
 
 
 class ProposalError(ValueError):
-    """The requested action cannot be proposed (unknown tool)."""
+    """The requested action cannot be proposed (unknown tool or out-of-range arguments)."""
 
 
 @dataclass(frozen=True)
@@ -47,9 +49,24 @@ class Proposal:
         }
 
 
+def proposal_args(tool_name: str, args: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """The only arguments a proposal keeps, normalized, so the human confirms exactly what will run.
+
+    ``activate_siren`` keeps ``duration_seconds`` (or the Spanish ``duracion_segundos``): a whole number of
+    seconds in 1..MAX_SIREN_SECONDS, default DEFAULT_SIREN_SECONDS. Other tools take no arguments.
+    """
+    args = dict(args or {})
+    if tool_name not in ACTIVATE_SIREN:
+        return {}
+    raw = args.get("duration_seconds", args.get("duracion_segundos", DEFAULT_SIREN_SECONDS))
+    if isinstance(raw, bool) or not isinstance(raw, int) or not 1 <= raw <= MAX_SIREN_SECONDS:
+        raise ProposalError(f"siren duration must be a whole number of seconds from 1 to {MAX_SIREN_SECONDS}")
+    return {"duration_seconds": raw}
+
+
 def new_proposal(proposal_id: str, tool_name: str, args: Dict[str, Any], *, origin: str, requested_by: str,
                  now: float, ttl: float = PROPOSAL_TTL_SECONDS) -> Proposal:
     if tool_name not in ALL_TOOLS:
         raise ProposalError(f"unknown physical tool: {tool_name!r}")
-    return Proposal(id=proposal_id, tool=canonical_action(tool_name), args=dict(args or {}), origin=origin,
+    return Proposal(id=proposal_id, tool=canonical_action(tool_name), args=proposal_args(tool_name, args), origin=origin,
                     requested_by=requested_by, created_at=now, expires_at=now + ttl)

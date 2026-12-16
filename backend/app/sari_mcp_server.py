@@ -16,7 +16,7 @@ OLLAMA_EMBED_MODEL = "nomic-embed-text"
 from app.database import SessionLocal
 from app.models import models
 from app.adapters.composition import proposals
-from app.application.proposals import describe
+from app.application.proposals import describe_proposal
 from app.routers.hardware import Actor
 
 
@@ -30,10 +30,10 @@ def _run(tool: str, args: dict) -> str:
     """Phase E: MCP never drives hardware. It creates a proposal a human confirms with the PIN."""
     result = proposals.propose(_mcp_actor(), tool, args, origin="mcp")
     if result.get("status") != "proposed":
-        return result.get("message", "Proposal refused.")
+        return f"{result.get('message', 'Proposal refused.')} Nothing was executed."
     p = result["proposal"]
     ttl = max(0, int(round(p["expires_at"] - p["created_at"])))
-    return (f"Proposed, nothing was executed: {describe(p['tool'], 'en')}. A human must confirm it with the PIN "
+    return (f"Proposed, nothing was executed: {describe_proposal(p['tool'], p['args'], 'en')}. A human must confirm it with the PIN "
             f"within {ttl} s (Telegram: /confirmar {p['id']} <PIN>, or the dashboard). Proposal id: {p['id']}.")
 
 

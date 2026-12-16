@@ -29,9 +29,24 @@ interface ProposalCardProps {
   onReject: () => void;
 }
 
+const ACTION_NAMES: Record<string, { es: string; en: string }> = {
+  activate_siren: { es: 'Activar la sirena', en: 'Activate the siren' },
+  deactivate_siren: { es: 'Desactivar la sirena', en: 'Deactivate the siren' },
+  lock_gates: { es: 'Bloquear los accesos', en: 'Lock the gates' },
+  unlock_gates: { es: 'Abrir los accesos', en: 'Unlock the gates' },
+};
+
+/** The action and the arguments the human is confirming, e.g. "Activar la sirena (45 s)". */
+function actionLabel(language: 'es' | 'en', tool: string, args: Record<string, unknown>): string {
+  const name = ACTION_NAMES[tool]?.[language] ?? tool;
+  const duration = args?.duration_seconds;
+  return typeof duration === 'number' ? `${name} (${duration} s)` : name;
+}
+
 const TEXT = {
   es: {
     title: 'Acción propuesta — requiere tu confirmación',
+    action: (tool: string, args: Record<string, unknown>) => actionLabel('es', tool, args),
     expiresIn: (s: number) => `Expira en ${s} s`,
     expired: 'Expiró: no se ejecutó nada.',
     confirm: 'Confirmar con PIN',
@@ -43,6 +58,7 @@ const TEXT = {
   },
   en: {
     title: 'Proposed action — needs your confirmation',
+    action: (tool: string, args: Record<string, unknown>) => actionLabel('en', tool, args),
     expiresIn: (s: number) => `Expires in ${s} s`,
     expired: 'Expired: nothing was executed.',
     confirm: 'Confirm with PIN',
@@ -58,6 +74,9 @@ const TEXT = {
 export default function ProposalCard({ proposal, outcome, canDecide, language, onConfirm, onReject }: ProposalCardProps) {
   const text = TEXT[language];
   const [now, setNow] = useState(() => Date.now() / 1000);
+  // Local deadline from the proposal's TTL, so a skewed browser clock does not hide the buttons.
+  // The server still decides expiry and answers 410 once it has passed.
+  const [deadline] = useState(() => Date.now() / 1000 + (proposal.expires_at - proposal.created_at));
 
   useEffect(() => {
     if (outcome.state !== 'pending') return;
@@ -65,8 +84,7 @@ export default function ProposalCard({ proposal, outcome, canDecide, language, o
     return () => window.clearInterval(timer);
   }, [outcome.state]);
 
-  // The server decides expiry; this countdown is only a hint (clocks may differ).
-  const secondsLeft = Math.max(0, Math.ceil(proposal.expires_at - now));
+  const secondsLeft = Math.max(0, Math.ceil(deadline - now));
   const open = outcome.state === 'pending' && secondsLeft > 0;
 
   let status: string | null = null;
@@ -81,8 +99,9 @@ export default function ProposalCard({ proposal, outcome, canDecide, language, o
         <span className="flex items-center gap-1.5">
           <ShieldAlert size={14} /> {text.title}
         </span>
-        <span className="font-mono text-[10px] text-zinc-500">ID {proposal.id}</span>
+        <span className="font-mono text-[10px] text-zinc-500">ID {proposal.id.slice(0, 8)}</span>
       </div>
+      <p className="mt-1.5 font-medium text-zinc-800 dark:text-zinc-200">{text.action(proposal.tool, proposal.args)}</p>
 
       {status ? (
         <p className="mt-2 text-zinc-700 dark:text-zinc-300">{status}</p>

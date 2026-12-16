@@ -57,3 +57,24 @@ Branch: `feat/llm-propose-confirm` (stacked on `feat/alarm-state-machine`). Deli
   - A wrong or locked-out PIN (401/429) keeps the card open. Other errors close it with the server's message.
   - Checks: `npx tsc -b` clean, no lint findings in the changed files (the remaining warnings were already there), `npm run build` ok.
   - Not verified in a browser: running the stack needs `docker compose up`, which this session must not run.
+- L5 Verification of E1–E3, run as a workflow with two independent verifiers (authorization/lifecycle and contract/differential).
+  - No blockers. S1–S7 PASS.
+  - Proved:
+    - races leave exactly one winner;
+    - permission is checked before the PIN on REST and Telegram;
+    - the action runs as the confirming human;
+    - Colang `"$res"` is rendered with Jinja and never by the LLM (nemoguardrails 0.24.1);
+    - 49 differential cases are byte-identical except the requested `/start` help lines.
+  - Advisories fixed test-first (13 new tests, 12 of them RED first):
+    - proposal ids are 128 bit (`token_hex(16)`; the column is `String(32)`, so no migration);
+    - siren durations are normalized and must be whole seconds 1..300, otherwise nothing is proposed;
+    - the Telegram notice, the chat reply, the MCP reply and the UI card show the duration;
+    - a store failure while deciding gives 503 on REST and a "no se ejecutó nada" reply on Telegram;
+    - an account without hardware permission gets 403 for any id, so it cannot probe ids;
+    - the LLM persona says actions are only proposed;
+    - a proposal made before NeMo fails is still returned;
+    - the UI countdown uses a local deadline, and error statuses are localized.
+  - Left open:
+    - rejections are recorded in `pending_actions`, not in `physical_action_log`;
+    - Telegram free text "activa la sirena <PIN>" still acts directly (keyword match plus the PIN, outside S1, pre-existing);
+    - proposals are response-only, so they vanish from the UI on reload while still open (`GET /api/actions/pending` is not used by the UI yet).

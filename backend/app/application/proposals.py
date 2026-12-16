@@ -35,6 +35,13 @@ def describe(tool: str, lang: str = "es") -> str:
     return texts.get(lang) or texts.get("es") or tool
 
 
+def describe_proposal(tool: str, args: Optional[dict], lang: str = "es") -> str:
+    """The action plus the arguments the human is confirming, e.g. "activar la sirena (45 s)"."""
+    text = describe(tool, lang)
+    duration = (args or {}).get("duration_seconds")
+    return f"{text} ({duration} s)" if duration is not None else text
+
+
 def telegram_buttons(proposal_id: str) -> dict:
     """Inline keyboard of a proposal: confirming still needs the PIN as a command, rejecting does not."""
     return {"inline_keyboard": [[
@@ -50,9 +57,9 @@ def proposal_reply(result: dict, lang: str = "es") -> str:
         p = result["proposal"]
         ttl = max(0, int(round(p["expires_at"] - p["created_at"])))
         if lang == "en":
-            return (f"🛡️ Action proposed (not executed): {describe(p['tool'], 'en')}. "
+            return (f"🛡️ Action proposed (not executed): {describe_proposal(p['tool'], p['args'], 'en')}. "
                     f"Confirm it with your PIN within {ttl} s or reject it. ID `{p['id']}`.")
-        return (f"🛡️ Acción propuesta (no ejecutada): {describe(p['tool'], 'es')}. "
+        return (f"🛡️ Acción propuesta (no ejecutada): {describe_proposal(p['tool'], p['args'], 'es')}. "
                 f"Confírmala con tu PIN en los próximos {ttl} s o recházala. ID `{p['id']}`.")
     if status == "denied":
         return ("⛔ Action denied: hardware control not authorized." if lang == "en"
@@ -65,7 +72,7 @@ def proposal_reply(result: dict, lang: str = "es") -> str:
 class ProposalService:
     def __init__(self, *, repo: ProposalRepository, physical_action: Callable[..., dict], audit: AuditPort,
                  broadcast: BroadcastPort, notify: Callable[[str], object],
-                 clock: Callable[[], float] = time.time, new_id: Callable[[], str] = lambda: secrets.token_hex(4)):
+                 clock: Callable[[], float] = time.time, new_id: Callable[[], str] = lambda: secrets.token_hex(16)):
         self.repo = repo
         self.physical_action = physical_action
         self.audit = audit
@@ -100,7 +107,7 @@ class ProposalService:
         self._publish({"event": "action_proposed", "proposal": proposal.to_dict()})
         if origin == "mcp":
             self._notify(TELEGRAM_PROPOSAL_MSG.format(requested_by=actor.name, origin=origin, id=proposal.id,
-                                                      action=describe(proposal.tool), ttl=int(proposal.expires_at - now)),
+                                                      action=describe_proposal(proposal.tool, proposal.args), ttl=int(proposal.expires_at - now)),
                          telegram_buttons(proposal.id))
         return {"status": "proposed", "proposal": proposal.to_dict()}
 
@@ -117,7 +124,10 @@ class ProposalService:
         before checking the PIN, so an account without permission learns nothing about the PIN."""
         if actor is not None and actor.may_confirm(proposal.tool):
             return None
-        self.audit.record(actor, proposal.tool, "denied", f"proposal {proposal.id}: not authorized to decide")
+        try:
+            self.audit.record(actor, proposal.tool, "denied", f"proposal {proposal.id}: not authorized to decide")
+        except Exception:  # noqa: BLE001 - the denial stands even if the audit store is down
+            logger.exception("Could not audit a denied decision")
         return {"status": "denied", "message": "⛔ Permission denied: hardware control not authorized."}
 
     def reject_pin(self, actor: Actor, proposal: Proposal, detail: str) -> None:
@@ -132,7 +142,12 @@ class ProposalService:
         if denied:
             return denied
         now = self.clock()
-        if not self.repo.decide(proposal_id, CONFIRMED, actor.name, now):
+        try:
+            decided = self.repo.decide(proposal_id, CONFIRMED, actor.name, now)
+        except Exception:  # noqa: BLE001 - not consumed, so nothing may run
+            logger.exception("Could not decide proposal %s", proposal_id)
+            return {"status": "failed", "message": "Proposal store unavailable; nothing was executed."}
+        if not decided:
             return self._not_open(proposal_id, now)
         try:
             result = self.physical_action(proposal.tool, proposal.args, actor=actor)
@@ -155,7 +170,12 @@ class ProposalService:
         if denied:
             return denied
         now = self.clock()
-        if not self.repo.decide(proposal_id, REJECTED, actor.name, now):
+        try:
+            decided = self.repo.decide(proposal_id, REJECTED, actor.name, now)
+        except Exception:  # noqa: BLE001
+            logger.exception("Could not decide proposal %s", proposal_id)
+            return {"status": "failed", "message": "Proposal store unavailable; nothing was executed."}
+        if not decided:
             return self._not_open(proposal_id, now)
         self._publish({"event": "action_decided", "id": proposal_id, "status": REJECTED})
         return {"status": "rejected", "proposal_id": proposal_id}

@@ -338,8 +338,8 @@ async def chat_endpoint(req: schemas.ChatRequest, db: Session = Depends(get_db),
         proposal_token = last_proposal.set(None)
         try:
             response = await rails_app.generate_async(messages=messages)
-            llm_proposal = last_proposal.get()
         finally:
+            llm_proposal = last_proposal.get()  # also when NeMo failed after proposing
             last_proposal.reset(proposal_token)
             current_lang.reset(lang_token)
             current_actor.reset(actor_token)
@@ -349,6 +349,10 @@ async def chat_endpoint(req: schemas.ChatRequest, db: Session = Depends(get_db),
             llm_text = response
     except Exception as e:
         print(f"NeMo Guardrails skipped, falling back to direct Ollama: {e}")
+
+    if not llm_text and llm_proposal is not None:
+        # NeMo failed after an action proposed: report the open proposal instead of asking Ollama.
+        llm_text = proposal_reply({"status": "proposed", "proposal": llm_proposal}, lang)
 
     # Fallback to Ollama with language enforcement prompt
     if not llm_text:

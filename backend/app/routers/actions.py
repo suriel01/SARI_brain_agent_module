@@ -11,7 +11,9 @@ from .deps import get_current_user
 
 router = APIRouter()
 
-HTTP_STATUS = {"denied": 403, "not_found": 404, "expired": 410, "already_decided": 409}
+HTTP_STATUS = {"denied": 403, "not_found": 404, "expired": 410, "already_decided": 409, "failed": 503}
+STORE_DOWN = {"status": "failed", "message": "Proposal store unavailable; nothing was executed."}
+DENIED = {"status": "denied", "message": "⛔ Permission denied: hardware control not authorized."}
 
 
 class ConfirmRequest(BaseModel):
@@ -25,10 +27,16 @@ def _respond(result: dict) -> dict:
 
 
 def _decider(current_user: dict, proposal_id: str):
-    proposal = proposals.get(proposal_id)
-    if proposal is None:
-        raise HTTPException(status_code=404, detail={"status": "not_found", "message": "Unknown proposal."})
     actor = Actor.from_user(current_user, "rest")
+    try:
+        proposal = proposals.get(proposal_id)
+    except Exception:  # noqa: BLE001 - nothing was decided or executed
+        raise HTTPException(status_code=503, detail=STORE_DOWN)
+    if proposal is None:
+        # Without permission an unknown id looks like any other id, so ids cannot be probed.
+        status, detail = (404, {"status": "not_found", "message": "Unknown proposal."}) \
+            if actor.can_control_hardware else (403, DENIED)
+        raise HTTPException(status_code=status, detail=detail)
     denied = proposals.check_permission(actor, proposal)
     if denied:
         raise HTTPException(status_code=403, detail=denied)

@@ -23,12 +23,22 @@ interface Message {
   proposal?: ActionProposal | null;
 }
 
+const PROPOSAL_ERRORS: Record<string, { es: string; en: string }> = {
+  expired: { es: 'La propuesta expiró: no se ejecutó nada.', en: 'The proposal expired: nothing was executed.' },
+  already_decided: { es: 'La propuesta ya fue decidida.', en: 'The proposal was already decided.' },
+  not_found: { es: 'La propuesta no existe.', en: 'Unknown proposal.' },
+  denied: { es: 'No tienes permiso para decidir esta acción.', en: 'You are not allowed to decide this action.' },
+  failed: { es: 'Servicio no disponible: no se ejecutó nada.', en: 'Service unavailable: nothing was executed.' },
+};
+
 /** Message of a failed confirm/reject: the API returns detail as text or as {status, message}. */
-async function proposalError(res: Response, fallback: string): Promise<string> {
+async function proposalError(res: Response, fallback: string, language: 'es' | 'en'): Promise<string> {
   try {
     const body = await res.json();
     const detail = body?.detail;
     if (typeof detail === 'string' && detail) return detail;
+    const known = detail && PROPOSAL_ERRORS[detail.status];
+    if (known) return known[language];
     if (detail && typeof detail.message === 'string' && detail.message) return detail.message;
   } catch {
     /* ignore */
@@ -208,6 +218,7 @@ export default function ChatPanel({ token, permissions, requestPin, fetchState, 
   const [previewSnapshot, setPreviewSnapshot] = useState<string | null>(null);
   const [proposalOutcomes, setProposalOutcomes] = useState<Record<string, ProposalOutcome>>({});
 
+  const uiLang: 'es' | 'en' = language === 'en' ? 'en' : 'es';
   const setOutcome = (id: string, outcome: ProposalOutcome) =>
     setProposalOutcomes(prev => ({ ...prev, [id]: outcome }));
 
@@ -227,9 +238,9 @@ export default function ChatPanel({ token, permissions, requestPin, fetchState, 
         } else if (res.status === 401 || res.status === 429) {
           // Wrong or locked-out PIN: nothing ran and the proposal stays open until it expires.
           setOutcome(proposal.id, { state: 'pending' });
-          alert(await proposalError(res, language === 'en' ? 'Invalid PIN.' : 'PIN inválido.'));
+          alert(await proposalError(res, language === 'en' ? 'Invalid PIN.' : 'PIN inválido.', uiLang));
         } else {
-          setOutcome(proposal.id, { state: 'closed', message: await proposalError(res, 'Error') });
+          setOutcome(proposal.id, { state: 'closed', message: await proposalError(res, 'Error', uiLang) });
         }
       } catch {
         setOutcome(proposal.id, { state: 'pending' });
@@ -242,7 +253,7 @@ export default function ChatPanel({ token, permissions, requestPin, fetchState, 
     setOutcome(proposal.id, { state: 'busy' });
     try {
       const res = await apiFetch(`/actions/${encodeURIComponent(proposal.id)}/reject`, token, { method: 'POST' });
-      setOutcome(proposal.id, res.ok ? { state: 'rejected' } : { state: 'closed', message: await proposalError(res, 'Error') });
+      setOutcome(proposal.id, res.ok ? { state: 'rejected' } : { state: 'closed', message: await proposalError(res, 'Error', uiLang) });
     } catch {
       setOutcome(proposal.id, { state: 'pending' });
     }
@@ -733,7 +744,7 @@ export default function ChatPanel({ token, permissions, requestPin, fetchState, 
                       proposal={msg.proposal}
                       outcome={proposalOutcomes[msg.proposal.id] || { state: 'pending' }}
                       canDecide={permissions.canControlHardware}
-                      language={language === 'en' ? 'en' : 'es'}
+                      language={uiLang}
                       onConfirm={() => confirmProposal(msg.proposal!)}
                       onReject={() => rejectProposal(msg.proposal!)}
                     />

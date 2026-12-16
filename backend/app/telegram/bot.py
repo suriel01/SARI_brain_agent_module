@@ -12,7 +12,7 @@ from .service import get_bot_token, is_chat_allowed, send_telegram_message, send
 from ..database import SessionLocal
 from ..routers.hardware import Actor, execute_physical_tool
 from ..adapters.composition import proposals, state
-from ..application.proposals import describe
+from ..application.proposals import describe_proposal
 import re
 from ..crud import crud
 from ..models import models
@@ -73,7 +73,7 @@ def _decision_reply(result: dict, proposal) -> str:
     if status == "confirmed":
         outcome = result.get("result", {})
         if outcome.get("status") == "success":
-            return f"✅ *Acción confirmada* y ejecutada: {describe(proposal.tool)}."
+            return f"✅ *Acción confirmada* y ejecutada: {describe_proposal(proposal.tool, proposal.args)}."
         return f"⚠️ *Acción confirmada*, pero no pudo completarse: {outcome.get('message', '')}"
     if status == "rejected":
         return f"❌ Propuesta `{proposal.id}` rechazada; no se ejecutó nada."
@@ -81,6 +81,8 @@ def _decision_reply(result: dict, proposal) -> str:
         return "⛔ Acción física denegada para este chat."
     if status == "expired":
         return "⌛ La propuesta expiró; no se ejecutó nada."
+    if status == "failed":
+        return "⚠️ No se pudo registrar la decisión (almacén de propuestas no disponible); no se ejecutó nada."
     if status == "already_decided":
         return "ℹ️ Esa propuesta ya fue decidida; no se ejecutó nada nuevo."
     return f"⚠️ {result.get('message', 'No se pudo procesar la propuesta.')}"
@@ -90,7 +92,11 @@ def _proposal_or_reply(proposal_id: str):
     """(proposal, None) or (None, reply) for an unknown or malformed id."""
     if not PROPOSAL_ID.fullmatch(proposal_id):
         return None, f"❓ La propuesta `{proposal_id[:16]}` no existe." if proposal_id.isalnum() else "❓ La propuesta no existe."
-    proposal = proposals.get(proposal_id)
+    try:
+        proposal = proposals.get(proposal_id)
+    except Exception:  # noqa: BLE001 - nothing was decided or executed
+        logger.exception("Proposal store unavailable")
+        return None, "⚠️ No se pudo consultar la propuesta (almacén no disponible); no se ejecutó nada."
     if proposal is None:
         return None, f"❓ La propuesta `{proposal_id}` no existe."
     return proposal, None
