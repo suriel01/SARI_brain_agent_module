@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
 from ..adapters.composition import proposals
+from ..application.proposals import DENIED, STORE_DOWN
 from ..domain.actors import Actor
 from ..security import require_pin
 from .deps import get_current_user
@@ -12,8 +13,6 @@ from .deps import get_current_user
 router = APIRouter()
 
 HTTP_STATUS = {"denied": 403, "not_found": 404, "expired": 410, "already_decided": 409, "failed": 503}
-STORE_DOWN = {"status": "failed", "message": "Proposal store unavailable; nothing was executed."}
-DENIED = {"status": "denied", "message": "⛔ Permission denied: hardware control not authorized."}
 
 
 class ConfirmRequest(BaseModel):
@@ -45,6 +44,9 @@ def _decider(current_user: dict, proposal_id: str):
 
 @router.get("/pending")
 def list_pending(limit: int = 50, current_user: dict = Depends(get_current_user)):
+    # Only people who may decide proposals see them; ids are not handed to every logged-in account.
+    if not Actor.from_user(current_user, "rest").can_control_hardware:
+        raise HTTPException(status_code=403, detail=DENIED)
     return proposals.pending(limit)
 
 

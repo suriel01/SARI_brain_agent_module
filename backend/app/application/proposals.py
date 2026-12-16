@@ -15,6 +15,10 @@ from .ports import AuditPort, BroadcastPort, ProposalRepository
 
 logger = logging.getLogger("sari_proposals")
 
+# Results shared by every channel (REST, Telegram, chat, MCP), so their texts cannot drift apart.
+DENIED = {"status": "denied", "message": "⛔ Permission denied: hardware control not authorized."}
+STORE_DOWN = {"status": "failed", "message": "Proposal store unavailable; nothing was executed."}
+
 ID_ATTEMPTS = 5
 
 DESCRIPTIONS = {
@@ -89,7 +93,7 @@ class ProposalService:
                 self.audit.record(actor, tool, "denied", f"proposal from {origin}: not authorized to propose")
             except Exception:  # noqa: BLE001 - the denial stands even if the audit store is down
                 logger.exception("Could not audit a denied proposal")
-            return {"status": "denied", "message": "⛔ Permission denied: hardware control not authorized."}
+            return dict(DENIED)
         now = self.clock()
         try:
             for _ in range(ID_ATTEMPTS):
@@ -128,27 +132,19 @@ class ProposalService:
             self.audit.record(actor, proposal.tool, "denied", f"proposal {proposal.id}: not authorized to decide")
         except Exception:  # noqa: BLE001 - the denial stands even if the audit store is down
             logger.exception("Could not audit a denied decision")
-        return {"status": "denied", "message": "⛔ Permission denied: hardware control not authorized."}
+        return dict(DENIED)
 
     def reject_pin(self, actor: Actor, proposal: Proposal, detail: str) -> None:
-        self.audit.record(actor, proposal.tool, "denied", f"proposal {proposal.id}: {detail}")
+        try:
+            self.audit.record(actor, proposal.tool, "denied", f"proposal {proposal.id}: {detail}")
+        except Exception:  # noqa: BLE001 - the wrong PIN is refused even if the audit store is down
+            logger.exception("Could not audit a refused PIN for proposal %s", proposal.id)
 
     def confirm(self, actor: Optional[Actor], proposal_id: str) -> dict:
         """Runs the proposed action once, as ``actor``. The caller has already checked the PIN."""
-        proposal = self.repo.get(proposal_id)
-        if proposal is None:
-            return {"status": "not_found", "message": "Unknown proposal."}
-        denied = self.check_permission(actor, proposal)
-        if denied:
-            return denied
-        now = self.clock()
-        try:
-            decided = self.repo.decide(proposal_id, CONFIRMED, actor.name, now)
-        except Exception:  # noqa: BLE001 - not consumed, so nothing may run
-            logger.exception("Could not decide proposal %s", proposal_id)
-            return {"status": "failed", "message": "Proposal store unavailable; nothing was executed."}
-        if not decided:
-            return self._not_open(proposal_id, now)
+        proposal, refused = self._claim(actor, proposal_id, CONFIRMED)
+        if refused:
+            return refused
         try:
             result = self.physical_action(proposal.tool, proposal.args, actor=actor)
         except Exception as exc:  # noqa: BLE001 - reported, never a 500 after the proposal was consumed
@@ -163,24 +159,31 @@ class ProposalService:
         return {"status": "confirmed", "proposal_id": proposal_id, "result": result}
 
     def reject(self, actor: Optional[Actor], proposal_id: str) -> dict:
-        proposal = self.repo.get(proposal_id)
-        if proposal is None:
-            return {"status": "not_found", "message": "Unknown proposal."}
-        denied = self.check_permission(actor, proposal)
-        if denied:
-            return denied
-        now = self.clock()
-        try:
-            decided = self.repo.decide(proposal_id, REJECTED, actor.name, now)
-        except Exception:  # noqa: BLE001
-            logger.exception("Could not decide proposal %s", proposal_id)
-            return {"status": "failed", "message": "Proposal store unavailable; nothing was executed."}
-        if not decided:
-            return self._not_open(proposal_id, now)
+        _, refused = self._claim(actor, proposal_id, REJECTED)
+        if refused:
+            return refused
         self._publish({"event": "action_decided", "id": proposal_id, "status": REJECTED})
         return {"status": "rejected", "proposal_id": proposal_id}
 
     # -- helpers -----------------------------------------------------------------------------------
+    def _claim(self, actor: Optional[Actor], proposal_id: str, status: str):
+        """Decides ``proposal_id`` as ``status`` for ``actor`` at most once: (proposal, None) when this call
+        won it, otherwise (None, refusal). A store failure refuses with STORE_DOWN: nothing may run."""
+        try:
+            proposal = self.repo.get(proposal_id)
+            if proposal is None:
+                return None, {"status": "not_found", "message": "Unknown proposal."}
+            denied = self.check_permission(actor, proposal)
+            if denied:
+                return None, denied
+            now = self.clock()
+            if self.repo.decide(proposal_id, status, actor.name, now):
+                return proposal, None
+            return None, self._not_open(proposal_id, now)
+        except Exception:  # noqa: BLE001 - not consumed (or unknown), so nothing may run
+            logger.exception("Could not decide proposal %s", proposal_id)
+            return None, dict(STORE_DOWN)
+
     def _not_open(self, proposal_id: str, now: float) -> dict:
         current = self.repo.get(proposal_id)
         if current is not None and current.status == PENDING:

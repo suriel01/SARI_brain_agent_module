@@ -78,3 +78,14 @@ Branch: `feat/llm-propose-confirm` (stacked on `feat/alarm-state-machine`). Deli
     - rejections are recorded in `pending_actions`, not in `physical_action_log`;
     - Telegram free text "activa la sirena <PIN>" still acts directly (keyword match plus the PIN, outside S1, pre-existing);
     - proposals are response-only, so they vanish from the UI on reload while still open (`GET /api/actions/pending` is not used by the UI yet).
+- L6 RDD review of `b9b5519..0c2cf44`.
+  - Lineage `review-b2c10883eb612a65`, owner granted consent, four lenses.
+  - Result: approved and acknowledged, with no blockers.
+  - Advisories fixed test-first (3 RED tests):
+    - `GET /api/actions/pending` now needs hardware permission;
+    - a wrong PIN is still refused (401 / PIN reply) when the audit store is down;
+    - every store failure while deciding (including the re-read after a refused decide) returns STORE_DOWN / 503, through one shared `ProposalService._claim`;
+    - the router reuses the service's `DENIED` / `STORE_DOWN` results;
+    - `import re` is grouped with the other imports;
+    - the persona no longer hard-codes the TTL.
+  - Refuted: `R3-contextvar-propagation`. The L5 contract verifier ran the real NeMo `generate_async` and saw the proposal come back.

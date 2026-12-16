@@ -301,3 +301,45 @@ def test_store_down_while_reading_a_proposal_is_503_and_runs_nothing(client, adm
     assert client.post(f"/api/actions/{pid}/reject", headers=admin_headers).status_code == 503
     assert "no se ejecutó nada" in tg(f"/confirmar {pid} {PIN}").lower()
     assert siren.calls == []
+
+
+# -- RDD review advisories (lineage review-b2c10883eb612a65) ----------------------------------------------
+def test_only_hardware_operators_can_list_open_proposals(client, admin_headers, monitor_headers, siren):
+    pid = mcp_proposal()
+    assert client.get("/api/actions/pending", headers=monitor_headers).status_code == 403
+    assert [p["id"] for p in client.get("/api/actions/pending", headers=admin_headers).json()] == [pid]
+
+
+def _audit_down(monkeypatch):
+    from app.adapters import composition
+
+    def broken(*a, **k):
+        raise RuntimeError("audit store down")
+    monkeypatch.setattr(composition.proposals.audit, "record", broken)
+
+
+def test_wrong_pin_is_still_refused_when_the_audit_store_is_down(client, admin_headers, siren, monkeypatch):
+    pid = mcp_proposal()
+    _audit_down(monkeypatch)
+    assert client.post(f"/api/actions/{pid}/confirm", json={"pin": "0000"}, headers=admin_headers).status_code == 401
+    assert "pin" in tg(f"/confirmar {pid} 0000").lower()
+    assert siren.calls == []
+
+
+def test_store_down_after_a_refused_decision_is_503(client, admin_headers, siren, monkeypatch):
+    from app.adapters import composition
+
+    pid = mcp_proposal()
+    repo = composition.proposals.repo
+    real_get = repo.get
+    calls = {"n": 0}
+
+    def get_then_fail(proposal_id):
+        calls["n"] += 1
+        if calls["n"] > 1:  # the lookup works; the re-read after a refused decide fails
+            raise RuntimeError("db down")
+        return real_get(proposal_id)
+    monkeypatch.setattr(repo, "decide", lambda *a, **k: False)
+    monkeypatch.setattr(repo, "get", get_then_fail)
+    assert client.post(f"/api/actions/{pid}/reject", headers=admin_headers).status_code == 503
+    assert siren.calls == []

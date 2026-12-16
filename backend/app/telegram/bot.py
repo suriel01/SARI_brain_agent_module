@@ -1,4 +1,5 @@
 import os
+import re
 import time
 import json
 import base64
@@ -13,7 +14,6 @@ from ..database import SessionLocal
 from ..routers.hardware import Actor, execute_physical_tool
 from ..adapters.composition import proposals, state
 from ..application.proposals import describe_proposal
-import re
 from ..crud import crud
 from ..models import models
 from ..netpolicy import is_allowed_stream_url
