@@ -4,6 +4,7 @@ import { apiFetch, readErrorDetail } from '../api';
 import { realtimeWsUrl } from '../config';
 import type { Permissions } from '../permissions';
 import { useLanguage } from '../i18n/LanguageContext';
+import ProposalCard, { type ActionProposal, type ProposalOutcome } from './ProposalCard';
 
 interface ChatPanelProps {
   token: string;
@@ -19,6 +20,20 @@ interface Message {
   created_at?: string;
   timestamp?: string;
   snapshot?: string;
+  proposal?: ActionProposal | null;
+}
+
+/** Message of a failed confirm/reject: the API returns detail as text or as {status, message}. */
+async function proposalError(res: Response, fallback: string): Promise<string> {
+  try {
+    const body = await res.json();
+    const detail = body?.detail;
+    if (typeof detail === 'string' && detail) return detail;
+    if (detail && typeof detail.message === 'string' && detail.message) return detail.message;
+  } catch {
+    /* ignore */
+  }
+  return fallback;
 }
 
 const formatMessageTimestamp = (dateStr?: string) => {
@@ -191,6 +206,47 @@ export default function ChatPanel({ token, permissions, requestPin, fetchState, 
   const [input, setInput] = useState('');
   const [loading, setLoading] = useState(false);
   const [previewSnapshot, setPreviewSnapshot] = useState<string | null>(null);
+  const [proposalOutcomes, setProposalOutcomes] = useState<Record<string, ProposalOutcome>>({});
+
+  const setOutcome = (id: string, outcome: ProposalOutcome) =>
+    setProposalOutcomes(prev => ({ ...prev, [id]: outcome }));
+
+  const confirmProposal = (proposal: ActionProposal) => {
+    requestPin(language === 'en' ? 'Confirm physical action' : 'Confirmar acción física', async (pin) => {
+      setOutcome(proposal.id, { state: 'busy' });
+      try {
+        const res = await apiFetch(`/actions/${encodeURIComponent(proposal.id)}/confirm`, token, {
+          method: 'POST',
+          body: JSON.stringify({ pin }),
+        });
+        if (res.ok) {
+          const body = await res.json();
+          const result = body?.result || {};
+          setOutcome(proposal.id, { state: 'confirmed', ok: result.status === 'success', message: String(result.message || '') });
+          fetchState();
+        } else if (res.status === 401 || res.status === 429) {
+          // Wrong or locked-out PIN: nothing ran and the proposal stays open until it expires.
+          setOutcome(proposal.id, { state: 'pending' });
+          alert(await proposalError(res, language === 'en' ? 'Invalid PIN.' : 'PIN inválido.'));
+        } else {
+          setOutcome(proposal.id, { state: 'closed', message: await proposalError(res, 'Error') });
+        }
+      } catch {
+        setOutcome(proposal.id, { state: 'pending' });
+        alert(language === 'en' ? 'Connection error: nothing was confirmed.' : 'Error de conexión: no se confirmó nada.');
+      }
+    });
+  };
+
+  const rejectProposal = async (proposal: ActionProposal) => {
+    setOutcome(proposal.id, { state: 'busy' });
+    try {
+      const res = await apiFetch(`/actions/${encodeURIComponent(proposal.id)}/reject`, token, { method: 'POST' });
+      setOutcome(proposal.id, res.ok ? { state: 'rejected' } : { state: 'closed', message: await proposalError(res, 'Error') });
+    } catch {
+      setOutcome(proposal.id, { state: 'pending' });
+    }
+  };
 
   const [sidebarWidth, setSidebarWidth] = useState(240);
   const [isChatsCollapsed, setIsChatsCollapsed] = useState(false);
@@ -671,6 +727,17 @@ export default function ChatPanel({ token, permissions, requestPin, fetchState, 
                       : 'bg-white dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100 rounded-tl-md border-zinc-200/80 dark:border-zinc-800/80'
                 }`}>
                   {renderFormattedContent(msg.content, msg.role === 'user')}
+
+                  {msg.proposal && (
+                    <ProposalCard
+                      proposal={msg.proposal}
+                      outcome={proposalOutcomes[msg.proposal.id] || { state: 'pending' }}
+                      canDecide={permissions.canControlHardware}
+                      language={language === 'en' ? 'en' : 'es'}
+                      onConfirm={() => confirmProposal(msg.proposal!)}
+                      onReject={() => rejectProposal(msg.proposal!)}
+                    />
+                  )}
 
                   {msg.snapshot && msg.snapshot.length > 500 && (
                     <div className="mt-3 rounded-2xl overflow-hidden border border-red-500/40 max-w-lg shadow-lg bg-zinc-950">

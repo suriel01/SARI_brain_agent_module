@@ -32,8 +32,8 @@ Branch: `feat/llm-propose-confirm` (stacked on `feat/alarm-state-machine`). Deli
 | ID | Specs | Route | Status | Commit |
 |---|---|---|---|---|
 | E1 | S1, S2, S3 | inline | done (15 tests RED→GREEN; full suite green with E2) | `02f48dd` |
-| E2 | S1, S4, S5 (API), S6, S7 | inline | done (24 tests RED→GREEN; 563 pass) | see git log |
-| E3 | S5 (UI) | inline (E2 finished first, so no parallel writer reason) | pending | |
+| E2 | S1, S4, S5 (API), S6, S7 | inline | done (24 tests RED→GREEN; 541 pass on this branch) | `5611d70` |
+| E3 | S5 (UI) | inline (E2 finished first, so no parallel writer reason) | done (tsc, lint, build) | see git log |
 
 ## Log
 
@@ -51,3 +51,9 @@ Branch: `feat/llm-propose-confirm` (stacked on `feat/alarm-state-machine`). Deli
   - Telegram: `/confirmar <ID> <PIN>` checks permission first, then the PIN (counted per chat; a wrong PIN is audited); `/rechazar <ID>` takes no PIN; the help text lists both (S4).
   - `ProposalService.propose` now audits a denied proposal. The chat previously audited denials through the choke point, so parity is kept.
   - Pinned old tests updated on purpose: `test_physical_actions` (the LLM and MCP no longer execute; a human confirm does, and MCP cannot confirm its own proposal) and `test_audit` (a successful chat request leaves no audit row until it is confirmed).
+- L4 E3: `components/ProposalCard.tsx` is presentational; `ChatPanel.tsx` is the container that owns the API calls and `requestPin`.
+  - A chat reply with `proposal` shows the card: ID, an expiry countdown (a hint only; the server decides), "Confirmar con PIN" and "Rechazar".
+  - Users without hardware permission see a note instead of the buttons.
+  - A wrong or locked-out PIN (401/429) keeps the card open. Other errors close it with the server's message.
+  - Checks: `npx tsc -b` clean, no lint findings in the changed files (the remaining warnings were already there), `npm run build` ok.
+  - Not verified in a browser: running the stack needs `docker compose up`, which this session must not run.
