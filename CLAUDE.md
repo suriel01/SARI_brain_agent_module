@@ -59,6 +59,7 @@ The brain core is hexagonal (`backend/app/`):
 - Outbound fetches to node addresses go through `netpolicy.validate_stream_url` (SSRF).
 - Machine-to-machine endpoints require node credentials; nothing that triggers hardware is unauthenticated.
 - The LLM never decides authorization; the backend does.
+- Language-driven channels (chat fast-rails, NeMo actions, MCP) never run a physical action: they create a 60 s one-time proposal (`composition.proposals`, `application/proposals.py`). A human with hardware permission confirms it with the PIN (`POST /api/actions/{id}/confirm`, or Telegram `/confirmar <ID> <PIN>`), and the action then runs through the choke point as that human. Telegram commands with the PIN in the message (`/sirena`, `/silenciar`, `/portones`) stay direct.
 - `get_current_user` re-reads role and permissions from the DB on every request; the JWT only proves identity. The WebSocket (`/ws`, `/`) takes the JWT as `?token=` and closes with 1008 without it.
 - Login and PIN attempts go through `backend/app/ratelimit.py` (5 failures in 15 min lock the account/IP/user/chat for 15 min; counters are in the database, so a lockout holds across workers and restarts). Pass `key=` to `require_pin` so wrong guesses count.
 - Telegram: callbacks from chats outside `TELEGRAM_ALLOWED_CHAT_IDS` are ignored; silencing the siren and operating gates need the PIN (`/silenciar <PIN>`, `/portones <PIN>`).

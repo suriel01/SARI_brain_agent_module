@@ -60,7 +60,8 @@ def test_chat_fast_rail_success_and_denial_are_audited(client, make_user, admin_
     client.post("/api/chat", json={"message": "activa la sirena", "pin": "4321"}, headers=admin_headers)
     monitor = make_user("chatter", role="monitor", can_create_chats=True)
     client.post("/api/chat", json={"message": "bloquear accesos", "pin": "4321"}, headers=monitor)
-    assert _rows()[0] == [("admin_u", "chat", "activate_siren", "success"), ("chatter", "chat", "lock_gates", "denied")]
+    # Phase E: the chat only proposes (no hardware, no audit row); a proposal it may not make is audited as denied.
+    assert _rows()[0] == [("chatter", "chat", "lock_gates", "denied")]
 
 
 def test_node_alert_is_audited(client, siren):

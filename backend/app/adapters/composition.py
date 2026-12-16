@@ -8,12 +8,14 @@ from typing import Optional
 
 from ..application.alarm import AlarmService
 from ..application.physical_actions import ExecutePhysicalAction
+from ..application.proposals import ProposalService
 from ..application.supervision import Supervisor
 from ..database import SessionLocal
 from ..domain.actors import Actor
 from .actuators.siren_http import HttpSiren
 from .persistence.alarm_sql import SqlAlarmRepository
 from .persistence.audit_sql import SqlAudit
+from .persistence.proposals_sql import SqlProposalRepository
 from .persistence.state_sql import SqlStateRepository
 from .realtime.ws_broadcast import WsBroadcast
 
@@ -27,12 +29,14 @@ alarm = AlarmService(repo=SqlAlarmRepository(SessionLocal), physical_action=phys
                      broadcast=broadcaster)
 
 
-def _telegram_notify(text: str) -> bool:
+def _telegram_notify(text: str, reply_markup: Optional[dict] = None) -> bool:
     from ..telegram.service import send_telegram_message
 
-    return send_telegram_message(text)
+    return send_telegram_message(text, reply_markup=reply_markup)
 
 
+proposals = ProposalService(repo=SqlProposalRepository(SessionLocal), physical_action=physical_action, audit=SqlAudit(),
+                            broadcast=broadcaster, notify=_telegram_notify)
 supervisor = Supervisor(repo=alarm.repo, broadcast=broadcaster, notify=_telegram_notify, siren_health=siren.health)
 
 

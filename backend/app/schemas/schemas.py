@@ -48,6 +48,8 @@ class ChatMessageCreate(ChatMessageBase):
 class ChatMessageResponse(ChatMessageBase):
     id: int
     timestamp: datetime
+    # Set only on the reply that proposed a physical action (Phase E); never stored with the message.
+    proposal: Optional[dict] = None
     class Config:
         orm_mode = True
 

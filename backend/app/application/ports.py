@@ -3,6 +3,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Protocol, Tupl
 
 from ..domain.actors import Actor
 from ..domain.alarm import AlarmStatus
+from ..domain.proposals import Proposal
 from ..domain.state import ActuatorState, RuntimeState
 
 
@@ -116,6 +117,25 @@ class AlarmRepository(Protocol):
         """Removes an active fault and records it as cleared. True only when it was active."""
 
     def active_faults(self) -> List[Dict[str, Any]]: ...
+
+
+class ProposalRepository(Protocol):
+    """Pending physical-action proposals shared by every process."""
+
+    def add(self, proposal: Proposal) -> bool:
+        """Stores a new proposal. False when its id is already taken."""
+
+    def get(self, proposal_id: str) -> Optional[Proposal]: ...
+
+    def decide(self, proposal_id: str, status: str, by: str, now: float) -> bool:
+        """Atomically moves a pending, unexpired proposal to ``status``. True only for the one caller that did."""
+
+    def expire(self, proposal_id: str, now: float) -> None:
+        """Marks a pending proposal whose time ran out as expired."""
+
+    def set_result(self, proposal_id: str, status: str, message: str) -> None: ...
+
+    def list_open(self, now: float, limit: int = 50) -> List[Proposal]: ...
 
 
 # Former name of the port, kept so existing imports keep working.

@@ -85,7 +85,9 @@ def test_llm_deactivate_denied_for_monitor(siren):
     assert HardwareState.siren_active is True
 
 
-def test_llm_action_allowed_for_operator(siren):
+def test_llm_action_for_operator_only_proposes_until_a_human_confirms(siren):
+    """Phase E: the LLM never drives hardware; a human confirms the proposal through the choke point."""
+    from app.adapters.composition import proposals
     from app.routers import chat
 
     token = chat.current_actor.set(Actor("admin_u", "llm", True))
@@ -93,6 +95,9 @@ def test_llm_action_allowed_for_operator(siren):
         _run(chat.action_activate_siren())
     finally:
         chat.current_actor.reset(token)
+    assert HardwareState.siren_active is False and siren.calls == []
+    (proposal,) = proposals.pending()
+    assert proposals.confirm(Actor("admin_u", "rest", True), proposal["id"])["result"]["status"] == "success"
     assert HardwareState.siren_active is True
 
 
@@ -118,5 +123,10 @@ def test_mcp_tools_go_through_choke_point(monkeypatch, siren):
     assert siren.calls == []
     monkeypatch.setenv("SARI_MCP_HARDWARE_ENABLED", "true")
     mcp_srv.activate_siren()
-    assert HardwareState.siren_active is True
+    assert HardwareState.siren_active is False and siren.calls == []  # Phase E: proposed only
+    from app.adapters.composition import proposals
+
+    (proposal,) = proposals.pending()
+    assert proposals.confirm(Actor("mcp:local", "mcp", True), proposal["id"])["status"] == "denied"  # no self-confirm
+    proposals.confirm(Actor("admin_u", "rest", True), proposal["id"])
     assert hardware.HardwareState.siren_active is True
